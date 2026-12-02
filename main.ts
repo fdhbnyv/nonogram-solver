@@ -297,14 +297,14 @@ class Beliefs {
   }
 }
 
-// Prototype nonogram solver for make.fun nonogram-solver-01.
+// Nonogram solver for make.fun nonogram-solver-01.
 // Pure Node, no dependencies. Line solving via a state DP (forward/backward
 // reachability over (block, run) states) + deterministic DFS with a node
 // budget. No clock is ever consulted for search decisions: branch order and
 // budgets are pure functions of the puzzle, so two runs agree byte for byte.
 //
 // Usage like the kit starter:
-//   MAKEFUN_INPUT_DIR=<in> MAKEFUN_OUTPUT_DIR=<out> node solver.mjs
+//   MAKEFUN_INPUT_DIR=<in> MAKEFUN_OUTPUT_DIR=<out> node main.ts
 
 export function parsePuzzle(text) {
   const lines = text.trim().split(/\r?\n/);
@@ -472,7 +472,7 @@ function solveCached(ctx, line, info, cells) {
 
 // seed: null for "all lines", else an array of line ids to start from
 // (rows 0..H-1, cols H..H+W-1). Returns 'solved' | 'stuck' | 'contradiction'.
-function propagate(ctx, grid, seed) {
+function propagate(ctx, grid, seed, trace = null) {
   const { p, rowInfo, colInfo, colBuf, before, queued: inQ } = ctx;
   const { width: W, height: H } = p;
   inQ.fill(0);
@@ -486,18 +486,138 @@ function propagate(ctx, grid, seed) {
       const y = line;
       const row = grid.subarray(y * W, (y + 1) * W);
       const changed = solveCached(ctx, line, rowInfo[y], row);
-      if (changed < 0) return 'contradiction';
-      if (changed > 0) for (let x = 0; x < W; x++) if (row[x] !== before[x]) push(H + x);
+      if (changed < 0) {
+        if (trace) trace.conflict = line;
+        return 'contradiction';
+      }
+      if (changed > 0) {
+        const tick = trace ? ++trace.tick : 0;
+        for (let x = 0; x < W; x++) if (row[x] !== before[x]) {
+          if (trace) { trace.time[y * W + x] = tick; trace.cause[y * W + x] = line; }
+          push(H + x);
+        }
+      }
     } else {
       const x = line - H;
       for (let y = 0; y < H; y++) colBuf[y] = grid[y * W + x];
       const changed = solveCached(ctx, line, colInfo[x], colBuf);
-      if (changed < 0) return 'contradiction';
-      if (changed > 0) for (let y = 0; y < H; y++) if (colBuf[y] !== before[y]) { grid[y * W + x] = colBuf[y]; push(y); }
+      if (changed < 0) {
+        if (trace) trace.conflict = line;
+        return 'contradiction';
+      }
+      if (changed > 0) {
+        const tick = trace ? ++trace.tick : 0;
+        for (let y = 0; y < H; y++) if (colBuf[y] !== before[y]) {
+          const cell = y * W + x;
+          if (trace) { trace.time[cell] = tick; trace.cause[cell] = line; }
+          grid[cell] = colBuf[y];
+          push(y);
+        }
+      }
     }
   }
   for (let i = 0; i < grid.length; i++) if (grid[i] === -1) return 'stuck';
   return 'solved';
+}
+
+class Nogoods {
+  private readonly keys = new Set<string>();
+  private readonly byLiteral = new Map<number, Uint16Array[]>();
+
+  add(literals: number[]): void {
+    const key = literals.slice().sort((first, second) => first - second).join(',');
+    if (this.keys.size >= 128 || this.keys.has(key)) return;
+    this.keys.add(key);
+    const clause = Uint16Array.from(literals);
+    for (const literal of clause) {
+      const bucket = this.byLiteral.get(literal);
+      if (bucket) bucket.push(clause);
+      else this.byLiteral.set(literal, [clause]);
+    }
+  }
+
+  get size(): number { return this.keys.size; }
+
+  conflicts(grid: Int8Array, literal: number, pool): boolean {
+    const clauses = this.byLiteral.get(literal);
+    if (!clauses) return false;
+    for (const clause of clauses) {
+      let matched = true;
+      let comparisons = 0;
+      for (const member of clause) {
+        comparisons++;
+        if (grid[member >>> 1] === (member & 1)) continue;
+        matched = false;
+        break;
+      }
+      pool.work -= comparisons;
+      if (matched) return true;
+    }
+    return false;
+  }
+}
+
+// Replay the guess on its parent board. Follow the incompatible line back to
+// the known inputs that made it impossible, then validate those inputs alone.
+function conflictSubset(ctx, root: Int8Array, parent: Int8Array, guess: number, room: () => boolean, evidence): number[] | null {
+  const { width, height } = ctx.p;
+  const replay = parent.slice();
+  const guessedCell = guess >>> 1;
+  replay[guessedCell] = guess & 1;
+  const trace = { tick: 1, conflict: -1, time: new Uint16Array(root.length), cause: new Int16Array(root.length).fill(-1) };
+  for (let cell = 0; cell < root.length; cell++) if (root[cell] < 0 && replay[cell] >= 0) trace.time[cell] = 1;
+  const dirty = [(guessedCell / width) | 0, height + guessedCell % width];
+  if (propagate(ctx, replay, dirty, trace) !== 'contradiction' || !room()) return null;
+  evidence.contradictions++;
+  const pending = [];
+  const seen = new Uint8Array(root.length);
+  function visitLine(line, priorTo, reduced = null) {
+    const row = line < height;
+    const first = row ? line * width : line - height;
+    const step = row ? 1 : width;
+    const length = row ? width : height;
+    for (let pos = 0; pos < length; pos++) {
+      if (reduced && reduced[pos] < 0) continue;
+      const cell = first + pos * step;
+      if (seen[cell] || trace.time[cell] === 0 || trace.time[cell] >= priorTo) continue;
+      seen[cell] = 1;
+      if (trace.cause[cell] >= 0) pending.push(cell);
+    }
+  }
+  const line = trace.conflict;
+  const row = line < height;
+  const first = row ? line * width : line - height;
+  const step = row ? 1 : width;
+  const length = row ? width : height;
+  const info = row ? ctx.rowInfo[line] : ctx.colInfo[line - height];
+  const reduced = Int8Array.from({ length }, (_, pos) => replay[first + pos * step]);
+  const candidate = new Int8Array(length);
+  for (let pos = 0; pos < length && room(); pos++) {
+    const cell = first + pos * step;
+    if (root[cell] >= 0 || reduced[pos] < 0) continue;
+    const value = reduced[pos];
+    reduced[pos] = -1;
+    candidate.set(reduced);
+    ctx.pool.work -= length;
+    if (solveLine(info, candidate) >= 0) reduced[pos] = value;
+  }
+  visitLine(line, trace.tick + 1, reduced);
+  while (pending.length > 0) {
+    const cell = pending.pop();
+    visitLine(trace.cause[cell], trace.time[cell]);
+  }
+  const subset = [];
+  if (seen[guessedCell]) subset.push(guess);
+  for (let cell = 0; cell < root.length; cell++) {
+    if (cell !== guessedCell && trace.time[cell] === 1 && seen[cell]) subset.push(cell * 2 + replay[cell]);
+  }
+  evidence.shortest = Math.min(evidence.shortest, subset.length);
+  if (subset.length === 0 || subset.length > 256 || !room()) return null;
+  evidence.properSubsets++;
+
+  replay.set(root);
+  for (const literal of subset) replay[literal >>> 1] = literal & 1;
+  return propagate(ctx, replay, null) === 'contradiction' ? subset : null;
 }
 
 // Enumerate up to `cap` completions of one line consistent with its current
@@ -533,25 +653,49 @@ function enumerateLine(info, cells, cap) {
 }
 
 // ---- search -----------------------------------------------------------------
-// Probe every unknown at the root. Inside DFS, probe the tightest line and
-// use one of three deterministic rules to choose the next assignment.
+// Probe every unknown at the root and at the first shallow belief state.
+// Deeper nodes selectively probe the tightest lines before branching.
 export function solvePuzzle(p, nodeBudget, opts = {}) {
-  const probeMaxU = opts.probeMaxU ?? 12;
   const { width: W, height: H } = p;
   const pool = opts.pool ?? { nodes: nodeBudget, work: Infinity };
   const ctx = makeCtx(p, pool);
   const trials = [new Int8Array(W * H), new Int8Array(W * H)];
   const support = new LineSolver(Math.max(W, H));
   const lineCells = new Uint8Array(Math.max(W, H));
-  const failed = opts.failed ?? new Set();
+  const nogoods = opts.nogoods ?? new Nogoods();
+  let nextLearning = 0;
+  let learningChecks = 0;
+  let nogoodHits = 0;
+  const evidence = { contradictions: 0, properSubsets: 0, shortest: W * H };
   const guesser = opts.branch === 'belief' ? new Beliefs(W, H, p.rows, p.cols) : null;
+  const [beliefRounds, damping, reverse, refreshDistance, beliefBias] = opts.guide ??
+    (Math.max(W, H) >= 60 ? [24, 0.68, false, 420, 20] : [18, 0.58, false, 360, 14]);
+  const beliefBands = new Uint8Array(Math.ceil(W * H / 180) + 1);
+  let refreshes = 0;
+  const refreshCap = Math.ceil(W * H / 240) + 4;
   let bestKnown = 0;
+  let deepest = 0;
   let nodes = 0;
-  let depthLimit = false;
-  const exhausted = () => depthLimit || nodes >= nodeBudget || pool.nodes <= 0 || pool.work <= 0;
+  let depthCuts = 0;
+  let shallowScanned = false;
+  let widestScannedDepth = 0;
+  let deepProbes = Math.min(2000, Math.floor(nodeBudget / 12));
+  const workFloor = opts.workFloor ?? 0;
+  const nodeCost = Math.ceil(W * H / 64);
+  const exhausted = () => nodes >= nodeBudget || pool.nodes <= 0 || pool.work <= workFloor;
   function spendNode() {
     nodes++;
     pool.nodes--;
+    pool.work -= nodeCost;
+  }
+
+  function learn(parent, guess) {
+    const room = () => pool.work - workFloor >= 250 * W * H;
+    if (!parent || learningChecks >= 96 || nodes < nextLearning || nogoods.size >= 128 || !room()) return;
+    nextLearning = nodes + Math.max(24, Math.ceil(nodeBudget / 240));
+    learningChecks++;
+    const clause = conflictSubset(ctx, start, parent, guess, room, evidence);
+    if (clause) nogoods.add(clause);
   }
 
   function lineProbability(grid, clue, length, first, step, pos) {
@@ -569,42 +713,73 @@ export function solvePuzzle(p, nodeBudget, opts = {}) {
     return row + col >= 1 ? 1 : 0;
   }
 
-  function minUnknownLine(grid, scope) {
-    let bestU = Infinity, bestLine = -1;
+  function tightLines(grid, scope) {
+    const lines = [];
+    const record = (line, unknown) => {
+      if (unknown === 0 || (lines.length === 3 && unknown >= lines[2].unknown)) return;
+      const before = lines.findIndex(entry => unknown < entry.unknown);
+      lines.splice(before === -1 ? lines.length : before, 0, { line, unknown });
+      if (lines.length > 3) lines.pop();
+    };
     for (let y = 0; y < H; y++) {
       if (scope && !scope.lines[y]) continue;
       let u = 0;
       for (let x = 0; x < W; x++) if (grid[y * W + x] === -1) u++;
-      if (u > 0 && u < bestU) { bestU = u; bestLine = y; }
+      record(y, u);
     }
     for (let x = 0; x < W; x++) {
       if (scope && !scope.lines[H + x]) continue;
       let u = 0;
       for (let y = 0; y < H; y++) if (grid[y * W + x] === -1) u++;
-      if (u > 0 && u < bestU) { bestU = u; bestLine = H + x; }
+      record(H + x, u);
     }
-    return { u: bestU, line: bestLine };
+    return lines;
   }
 
   // Propagate, then probe; mutates grid. Returns propagate-style status.
-  function propagateProbe(grid, seed, scope) {
+  function propagateProbe(grid, seed, scope, depth) {
     let st = propagate(ctx, grid, seed);
     if (st !== 'stuck') return st;
-    const full = seed === null;
-    for (let round = 0; round < 16; round++) {
+    const shallow = guesser && depth === 1 && !scope && !shallowScanned;
+    const full = seed === null || shallow;
+    if (shallow) shallowScanned = true;
+    if (!full && deepProbes <= 0) return st;
+    let wide = false;
+    if (!full && grid.length >= 2500 && !scope) {
+      let unknown = 0;
+      for (let cell = 0; cell < grid.length && unknown <= 384; cell++) if (grid[cell] < 0) unknown++;
+      wide = unknown > 384;
+      if (wide) {
+        if (depth % 12 !== 0 || depth <= widestScannedDepth) return st;
+        widestScannedDepth = depth;
+      }
+    }
+    for (let round = 0; round < (shallow || wide ? 1 : 16); round++) {
       const cellsIdx = [];
       if (full) {
         for (let cell = 0; cell < grid.length; cell++) if (grid[cell] === -1) cellsIdx.push(cell);
       } else {
-        const { u, line } = minUnknownLine(grid, scope);
-        if (line < 0) return 'solved';
-        if (u > probeMaxU) return 'stuck';
-        if (line < H) { for (let x = 0; x < W; x++) if (grid[line * W + x] === -1) cellsIdx.push(line * W + x); }
-        else { const x = line - H; for (let y = 0; y < H; y++) if (grid[y * W + x] === -1) cellsIdx.push(y * W + x); }
+        const lines = tightLines(grid, scope);
+        if (lines.length === 0) return 'solved';
+        const distinct = new Set();
+        for (const { line } of lines) {
+          const first = line < H ? line * W : line - H;
+          const step = line < H ? 1 : W;
+          const length = line < H ? W : H;
+          const unknowns = [];
+          for (let pos = 0; pos < length; pos++) {
+            const cell = first + pos * step;
+            if (grid[cell] === -1) unknowns.push(cell);
+          }
+          const take = wide ? Math.min(8, unknowns.length) : unknowns.length;
+          for (let pos = 0; pos < take; pos++) distinct.add(unknowns[Math.floor(pos * unknowns.length / take)]);
+        }
+        cellsIdx.push(...distinct);
       }
       let progressed = false;
       for (const idx of cellsIdx) {
         if (grid[idx] !== -1) continue;
+        if (!full && --deepProbes < 0) return 'stuck';
         const dirty = [(idx / W) | 0, H + idx % W];
         let contraMask = 0;
         for (let side = 0; side < 2; side++) {
@@ -684,15 +859,21 @@ export function solvePuzzle(p, nodeBudget, opts = {}) {
     return groups.size > 1 ? [...groups.values()].sort((a, b) => a.cells.length - b.cells.length) : null;
   }
 
-  function dfs(grid, seed, scope = null, guide = null, depth = 0) {
-    const st = seed === undefined ? 'stuck' : propagateProbe(grid, seed, scope);
-    if (st === 'contradiction') return null;
+  function dfs(grid, seed, scope = null, guide = null, depth = 0, parent = null, guess = -1) {
+    deepest = Math.max(deepest, depth);
+    const st = seed === undefined ? 'stuck' : propagateProbe(grid, seed, scope, depth);
+    if (st === 'contradiction') {
+      learn(parent, guess);
+      return null;
+    }
     if (st === 'solved') return grid;
     if (scope && scope.cells.every(cell => grid[cell] !== -1)) return grid;
-    if (depth >= 768) depthLimit = true;
+    // A depth cut leaves this path undecided. Siblings retain their budgets.
+    if (depth >= 768) {
+      depthCuts++;
+      return null;
+    }
     if (exhausted()) return null;
-    const key = Buffer.from(grid.buffer, grid.byteOffset, grid.byteLength).toString('latin1');
-    if (failed.has(key)) return null;
     const islands = components(grid, scope);
     let result = grid;
     if (islands) {
@@ -703,7 +884,6 @@ export function solvePuzzle(p, nodeBudget, opts = {}) {
     } else {
       result = branch(grid, scope, guide, depth);
     }
-    if (!result && !exhausted() && failed.size < 1024) failed.add(key);
     return result;
   }
 
@@ -718,86 +898,46 @@ export function solvePuzzle(p, nodeBudget, opts = {}) {
       unknown++;
     }
     bestKnown = Math.max(bestKnown, grid.length - unknown);
-    if (guesser && !scope && (!guide || guide.unknown - unknown >= 360) && pool.work > grid.length * 160) {
-      pool.work -= grid.length * 160;
-      const beliefs = guesser.estimate(Uint8Array.from(grid, value => value < 0 ? 0 : 2 - value), 18, 0.58);
+    const band = Math.floor((grid.length - unknown) / 180);
+    const refreshCost = grid.length * Math.ceil(160 * beliefRounds / 18);
+    if (guesser && !scope && refreshes < refreshCap && beliefBands[band] < 2 && (!guide || guide.unknown - unknown >= refreshDistance) && pool.work - workFloor > refreshCost) {
+      refreshes++;
+      beliefBands[band]++;
+      pool.work -= refreshCost;
+      const beliefs = guesser.estimate(Uint8Array.from(grid, value => value < 0 ? 0 : 2 - value), beliefRounds, damping, reverse);
       if (beliefs) guide = { beliefs, unknown };
     }
     let bc = -1, bs = Infinity;
-    const candidates = [];
     for (let i = 0; i < grid.length; i++) {
       if (grid[i] !== -1) continue;
       const row = (i / W) | 0;
       if (scope && !scope.lines[row]) continue;
-      const s = rowU[row] + colU[i % W] - 14 * Math.abs(guide?.beliefs[i] ?? 0);
+      const s = rowU[row] + colU[i % W] - beliefBias * Math.abs(guide?.beliefs[i] ?? 0);
       if (s < bs) { bs = s; bc = i; }
-      if (opts.branch === 'impact' && (candidates.length < 5 || s < candidates[4].score)) {
-        const place = candidates.findIndex(candidate => s < candidate.score);
-        candidates.splice(place < 0 ? candidates.length : place, 0, { cell: i, score: s });
-        if (candidates.length > 5) candidates.pop();
-      }
     }
-    if (candidates.length > 0) return impactBranch(grid, scope, candidates, depth);
     if (bc < 0) return grid;
     const bx = bc % W, by = (bc / W) | 0;
     const odds = guide?.beliefs[bc] ?? 0;
     const preferred = Math.abs(odds) >= 1 ? Number(odds > 0) : preferredValue(grid, bx, by);
     for (const v of [preferred, 1 - preferred]) {
+      if (exhausted()) return null;
       spendNode();
       const child = grid.slice();
       child[bc] = v;
-      const out = dfs(child, [by, H + bx], scope, guide, depth + 1);
+      const literal = 2 * bc + v;
+      if (nogoods.conflicts(child, literal, pool)) {
+        nogoodHits++;
+        continue;
+      }
+      const out = dfs(child, [by, H + bx], scope, guide, depth + 1, grid, literal);
       if (out) return out;
-      if (exhausted()) return null;
-    }
-    return null;
-  }
-
-  function impactBranch(grid, scope, candidates, depth) {
-    let bestPair = null;
-    let bestImpact = -1;
-    for (const { cell } of candidates) {
-      const row = (cell / W) | 0;
-      const col = cell % W;
-      const dirty = [row, H + col];
-      const losses = [0, 0];
-      const contradictions = [false, false];
-      for (let value = 0; value < 2; value++) {
-        if (exhausted()) return null;
-        spendNode();
-        const trial = trials[value];
-        trial.set(grid);
-        trial[cell] = value;
-        const status = propagate(ctx, trial, dirty);
-        if (status === 'solved') return trial.slice();
-        if (status === 'contradiction') {
-          contradictions[value] = true;
-          continue;
-        }
-        for (let i = 0; i < grid.length; i++) if (grid[i] < 0 && trial[i] >= 0) losses[value]++;
-      }
-      if (contradictions[0] && contradictions[1]) return null;
-      if (contradictions[0] || contradictions[1]) {
-        return dfs(trials[contradictions[0] ? 1 : 0].slice(), undefined, scope, null, depth + 1);
-      }
-      const impact = 4 * Math.min(...losses) + Math.max(...losses);
-      if (impact > bestImpact) {
-        const preferred = preferredValue(grid, col, row);
-        bestPair = [trials[preferred].slice(), trials[1 - preferred].slice()];
-        bestImpact = impact;
-      }
-    }
-    for (const child of bestPair ?? []) {
-      const result = dfs(child, undefined, scope, null, depth + 1);
-      if (result || exhausted()) return result;
     }
     return null;
   }
 
   const start = opts.initial?.slice() ?? new Int8Array(W * H).fill(-1);
   const solved = dfs(start, opts.initial ? undefined : null);
-  if (solved) return { grid: solved, solved: true, nodes, root: start, failed, bestKnown };
-  return { grid: start, solved: false, nodes, root: start, failed, bestKnown };
+  return { grid: solved ?? start, solved: solved !== null, nodes, root: start, nogoods, bestKnown, depthCuts, deepest, refreshes, learningChecks, nogoodHits, evidence };
 }
 
 export function gridText(p, grid) {
@@ -816,29 +956,41 @@ export function gridText(p, grid) {
 // (never by the clock), keeping two runs byte-identical.
 export function budgetFor(p) {
   const cells = p.width * p.height;
-  return Math.max(5000, Math.min(20000, cells * 30));
+  if (Math.max(p.width, p.height) >= 60) return 90_000;
+  return Math.max(10_000, cells * 24);
+}
+
+export function solveSet(puzzles, onAttempt = () => {}) {
+  const pool = { nodes: 950_000, work: 260_000_000 };
+  for (const branch of ['belief', 'cell']) {
+    const pending = puzzles.filter(entry => !entry.result?.solved);
+    if (branch === 'cell') pending.sort((a, b) => b.result.bestKnown / (b.puzzle.width * b.puzzle.height) - a.result.bestKnown / (a.puzzle.width * a.puzzle.height));
+    for (let index = 0; index < pending.length; index++) {
+      const entry = pending[index];
+      const { puzzle, result } = entry;
+      if (result && (pool.nodes <= 0 || pool.work <= 0)) break;
+      const budget = branch === 'belief' ? budgetFor(puzzle) : Math.min(6000, Math.ceil(pool.nodes / (pending.length - index)));
+      // Reserve work for each puzzle that has yet to start its belief pass.
+      const reserve = branch === 'belief' ? pending.slice(index + 1).reduce((sum, entry) => sum + 3000 * entry.puzzle.width * entry.puzzle.height, 0) : 0;
+      const attemptWork = Math.max(9_000_000, 8600 * puzzle.width * puzzle.height);
+      const workFloor = Math.max(reserve, pool.work - attemptWork);
+      const before = pool.work;
+      entry.result = solvePuzzle(puzzle, budget, { pool, branch, initial: result?.root, nogoods: result?.nogoods, workFloor });
+      onAttempt({ id: entry.id, branch, solved: entry.result.solved, nodes: entry.result.nodes, work: before - pool.work, workLeft: pool.work, budget, known: entry.result.bestKnown, cuts: entry.result.depthCuts, deepest: entry.result.deepest, refreshes: entry.result.refreshes, clauses: entry.result.nogoods.size, replays: entry.result.learningChecks, hits: entry.result.nogoodHits, evidence: entry.result.evidence });
+      if (entry.result.solved) entry.result.nogoods = null;
+    }
+  }
 }
 
 function main() {
   const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
   const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-  const pool = { nodes: 150_000, work: 80_000_000 };
   const puzzles = readdirSync(I).sort().map(id => ({
     id,
     puzzle: parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8')),
     result: null,
   }));
-  for (const branch of ['cell', 'belief', 'impact']) {
-    const pending = puzzles.filter(entry => !entry.result?.solved);
-    if (branch !== 'cell') pending.sort((a, b) => b.result.bestKnown / (b.puzzle.width * b.puzzle.height) - a.result.bestKnown / (a.puzzle.width * a.puzzle.height));
-    for (let index = 0; index < pending.length; index++) {
-      const entry = pending[index];
-      const { puzzle, result } = entry;
-      if (result && (pool.nodes <= 0 || pool.work <= 0)) break;
-      const budget = branch === 'cell' ? budgetFor(puzzle) : Math.ceil(pool.nodes / (pending.length - index) / (branch === 'belief' ? 2 : 1));
-      entry.result = solvePuzzle(puzzle, budget, { pool, branch, initial: result?.root, failed: result?.failed });
-    }
-  }
+  solveSet(puzzles);
   for (const entry of puzzles) {
     const { id, puzzle, result } = entry;
     mkdirSync(join(O, id), { recursive: true });
