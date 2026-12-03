@@ -869,7 +869,7 @@ export function solvePuzzle(p, nodeBudget, opts = {}) {
     if (st === 'solved') return grid;
     if (scope && scope.cells.every(cell => grid[cell] !== -1)) return grid;
     // A depth cut leaves this path undecided. Siblings retain their budgets.
-    if (depth >= 768) {
+    if (depth >= (opts.depthCap ?? 768)) {
       depthCuts++;
       return null;
     }
@@ -961,7 +961,8 @@ export function budgetFor(p) {
 }
 
 export function solveSet(puzzles, onAttempt = () => {}) {
-  const pool = { nodes: 950_000, work: 260_000_000 };
+  const primaryWork = 260_000_000;
+  const pool = { nodes: 950_000, work: primaryWork };
   for (const branch of ['belief', 'cell']) {
     const pending = puzzles.filter(entry => !entry.result?.solved);
     if (branch === 'cell') pending.sort((a, b) => b.result.bestKnown / (b.puzzle.width * b.puzzle.height) - a.result.bestKnown / (a.puzzle.width * a.puzzle.height));
@@ -976,8 +977,44 @@ export function solveSet(puzzles, onAttempt = () => {}) {
       const workFloor = Math.max(reserve, pool.work - attemptWork);
       const before = pool.work;
       entry.result = solvePuzzle(puzzle, budget, { pool, branch, initial: result?.root, nogoods: result?.nogoods, workFloor });
+      if (branch === 'belief') entry.beliefProgress = entry.result.bestKnown / entry.result.root.length;
       onAttempt({ id: entry.id, branch, solved: entry.result.solved, nodes: entry.result.nodes, work: before - pool.work, workLeft: pool.work, budget, known: entry.result.bestKnown, cuts: entry.result.depthCuts, deepest: entry.result.deepest, refreshes: entry.result.refreshes, clauses: entry.result.nogoods.size, replays: entry.result.learningChecks, hits: entry.result.nogoodHits, evidence: entry.result.evidence });
       if (entry.result.solved) entry.result.nogoods = null;
+    }
+  }
+  const workSpent = primaryWork - pool.work;
+  const largeCount = puzzles.filter(({ puzzle }) => Math.min(puzzle.width, puzzle.height) >= 60).length;
+  // Dense stress sets retain a shorter retry allowance because the primary
+  // searches can spend most of the set's work on full-size puzzles.
+  const retryLimit = largeCount >= 7 ? 16_000_000 : 128_000_000;
+  const extra = { nodes: 180_000, work: Math.min(retryLimit, 300_000_000 - workSpent) };
+  retryLargePuzzles(puzzles, extra, onAttempt);
+}
+
+function retryLargePuzzles(puzzles, pool, onAttempt) {
+  // Spend the remaining set allowance on large unsolved puzzles after the
+  // original passes have completed. Keep their outputs unless a retry solves.
+  const pending = puzzles.filter(({ puzzle, result }) => !result.solved && Math.min(puzzle.width, puzzle.height) >= 60);
+  pending.sort((first, second) => second.beliefProgress - first.beliefProgress);
+  for (const useConflicts of [true, false]) {
+    for (const entry of pending) {
+      if (entry.result.solved) continue;
+      if (pool.nodes <= 0 || pool.work < 7_000_000) return;
+      const before = pool.work;
+      const workFloor = Math.max(0, before - (useConflicts ? 32_000_000 : 34_000_000));
+      const { puzzle } = entry;
+      let result;
+      if (useConflicts) {
+        const blank = new Int8Array(puzzle.width * puzzle.height).fill(-1);
+        result = solveWithConflicts(puzzle, blank, pool, { workFloor, rounds: 45, damping: 0.68, bias: 18 });
+      } else {
+        result = solvePuzzle(puzzle, Math.min(95_000, pool.nodes), {
+          pool, workFloor, branch: 'belief', initial: entry.result.root, depthCap: 1000,
+          guide: [42, 0.58, false, 400, 50],
+        });
+      }
+      onAttempt({ id: entry.id, branch: useConflicts ? 'conflict-backjump' : 'refined-belief', solved: result.solved, nodes: result.nodes, conflicts: result.conflicts, work: before - pool.work, known: result.bestKnown });
+      if (result.solved) entry.result = { solved: true, grid: result.grid };
     }
   }
 }
@@ -996,6 +1033,301 @@ function main() {
     mkdirSync(join(O, id), { recursive: true });
     writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, result.grid));
   }
+}
+
+export function solveWithConflicts(puzzle, startingGrid, pool, options = {}) {
+  const { width, height } = puzzle;
+  const area = width * height;
+  const size = height + width;
+  const ctx = makeCtx(puzzle, pool);
+  const grid = startingGrid.slice();
+  const row = Int16Array.from({ length: area }, (_, cell) => Math.floor(cell / width));
+  const col = Int16Array.from({ length: area }, (_, cell) => cell % width);
+  const rowUnknown = new Int16Array(height);
+  const colUnknown = new Int16Array(width);
+  const lines = Array.from({ length: size }, (_, line) => {
+    const horizontal = line < height;
+    return {
+      cells: Uint16Array.from({ length: horizontal ? width : height }, (_, offset) => horizontal ? line * width + offset : offset * width + line - height),
+      info: horizontal ? ctx.rowInfo[line] : ctx.colInfo[line - height],
+      scratch: new Int8Array(horizontal ? width : height),
+    };
+  });
+  const reasons = new Int32Array(area).fill(-1);
+  const prefix = new Uint16Array(area);
+  const depth = new Uint16Array(area);
+  const assignedAt = new Int16Array(area).fill(-1);
+  const choices = [];
+  const activity = new Float64Array(area);
+  const trail = [];
+  const clauses = [];
+  const watched = new Array(2 * area);
+  const queued = new Uint8Array(size);
+  const dirty = [];
+  let watchedHead = 0;
+  let dirtyHead = 0;
+  let nodes = 0;
+  let conflicts = 0;
+  let unknown = 0;
+  let bestKnown = 0;
+  let bump = 1;
+  let restartDistance = options.restart ?? 96;
+  let restartAt = restartDistance;
+  let reestimates = 0;
+  let guideKnown = -area;
+  let rootGuide = null;
+  let guide = null;
+  const model = new Beliefs(width, height, puzzle.rows, puzzle.cols);
+  const maxConflicts = options.maxConflicts ?? 18_000;
+  const workFloor = options.workFloor ?? 0;
+  const exhausted = () => pool.nodes <= 0 || pool.work <= workFloor || conflicts >= maxConflicts;
+  const findList = literal => watched[literal] ?? (watched[literal] = []);
+
+  function queue(line) {
+    if (queued[line]) return;
+    queued[line] = 1;
+    dirty.push(line);
+  }
+
+  function assign(cell, value, reason, cutoff) {
+    grid[cell] = value;
+    depth[cell] = choices.length;
+    reasons[cell] = reason;
+    prefix[cell] = cutoff;
+    assignedAt[cell] = trail.length;
+    trail.push(cell);
+    unknown--;
+    rowUnknown[row[cell]]--;
+    colUnknown[col[cell]]--;
+    queue(row[cell]);
+    queue(height + col[cell]);
+  }
+
+  function resetQueues() {
+    dirty.length = 0;
+    dirtyHead = 0;
+    queued.fill(0);
+  }
+
+  function undo(level) {
+    if (level === choices.length) return;
+    const keep = choices[level];
+    for (let index = trail.length - 1; index >= keep; index--) {
+      const cell = trail[index];
+      grid[cell] = -1;
+      assignedAt[cell] = -1;
+      depth[cell] = 0;
+      unknown++;
+      rowUnknown[row[cell]]++;
+      colUnknown[col[cell]]++;
+    }
+    trail.length = keep;
+    watchedHead = Math.min(watchedHead, keep);
+    choices.length = level;
+    resetQueues();
+  }
+
+  function propagateAll() {
+    while (watchedHead < trail.length || dirtyHead < dirty.length) {
+      if (exhausted()) return -2;
+      if (watchedHead < trail.length) {
+        const cell = trail[watchedHead++];
+        const literal = 2 * cell + grid[cell];
+        const bucket = watched[literal];
+        if (!bucket) continue;
+        let index = 0;
+        while (index < bucket.length) {
+          if (exhausted()) return -2;
+          const id = bucket[index];
+          const clause = clauses[id];
+          const side = clause.members[clause.watch[0]] === literal ? 0 : 1;
+          const otherIndex = clause.watch[1 - side];
+          const other = clause.members[otherIndex];
+          const otherCell = other >>> 1;
+          pool.work -= 2;
+          if (grid[otherCell] === 1 - (other & 1)) { index++; continue; }
+          let replace = -1;
+          for (let k = 0; k < clause.members.length; k++) {
+            if (k === otherIndex) continue;
+            const candidate = clause.members[k];
+            pool.work--;
+            if (grid[candidate >>> 1] !== (candidate & 1)) { replace = k; break; }
+          }
+          if (replace >= 0) {
+            clause.watch[side] = replace;
+            bucket[index] = bucket[bucket.length - 1];
+            bucket.pop();
+            findList(clause.members[replace]).push(id);
+          } else {
+            if (grid[otherCell] >= 0) return size + id;
+            assign(otherCell, 1 - (other & 1), size + id, trail.length);
+            index++;
+          }
+        }
+        continue;
+      }
+      const line = dirty[dirtyHead++];
+      queued[line] = 0;
+      const { cells, info, scratch } = lines[line];
+      for (let pos = 0; pos < cells.length; pos++) scratch[pos] = grid[cells[pos]];
+      const changed = solveCached(ctx, line, info, scratch);
+      if (changed < 0) return line;
+      if (changed === 0) continue;
+      const cutoff = trail.length;
+      for (let pos = 0; pos < cells.length; pos++) {
+        const cell = cells[pos];
+        if (grid[cell] < 0 && scratch[pos] >= 0) assign(cell, scratch[pos], line, cutoff);
+      }
+    }
+    resetQueues();
+    return -1;
+  }
+
+  function antecedents(reason, cutoff, pivot, trim = false) {
+    if (reason >= size) {
+      const result = [];
+      for (const literal of clauses[reason - size].members) {
+        const cell = literal >>> 1;
+        if (cell !== pivot && depth[cell] !== 0) result.push(cell);
+      }
+      pool.work -= clauses[reason - size].members.length;
+      return result;
+    }
+    const { cells, info } = lines[reason];
+    pool.work -= cells.length;
+    const positions = [];
+    let known = null;
+    if (trim) known = new Int8Array(cells.length).fill(-1);
+    for (let pos = 0; pos < cells.length; pos++) {
+      const cell = cells[pos];
+      if (cell === pivot) { if (known) known[pos] = 1 - grid[cell]; continue; }
+      if (grid[cell] < 0 || assignedAt[cell] >= cutoff) continue;
+      if (known) known[pos] = grid[cell];
+      if (depth[cell] !== 0) positions.push(pos);
+    }
+    if (!known || positions.length <= 4) return positions.map(pos => cells[pos]);
+    const ordered = positions.slice().sort((first, second) => depth[cells[second]] - depth[cells[first]]);
+    const trial = new Int8Array(cells.length);
+    const trimCap = options.trim ?? 16;
+    for (let attempt = 0; attempt < Math.min(trimCap, ordered.length) && !exhausted(); attempt++) {
+      const pos = ordered[attempt];
+      const previous = known[pos];
+      known[pos] = -1;
+      trial.set(known);
+      pool.work -= cells.length;
+      if (solveLine(info, trial) >= 0) known[pos] = previous;
+    }
+    return positions.filter(pos => known[pos] >= 0).map(pos => cells[pos]);
+  }
+
+  function explain(conflict) {
+    const cause = antecedents(conflict, trail.length, -1, true);
+    let highest = 0;
+    for (const cell of cause) highest = Math.max(highest, depth[cell]);
+    if (highest === 0) return null;
+    const seen = new Uint8Array(area);
+    const earlier = [];
+    let waiting = 0;
+    function add(cell) {
+      if (seen[cell]) return;
+      seen[cell] = 1;
+      activity[cell] += bump;
+      if (depth[cell] === highest) waiting++;
+      else earlier.push(cell);
+    }
+    for (const cell of cause) add(cell);
+    let cursor = trail.length - 1;
+    let expanded = 0;
+    // Resolve the newest implications until just one assignment remains at
+    // the highest level. The others determine where the clause becomes unit.
+    for (; cursor >= 0; cursor--) {
+      const cell = trail[cursor];
+      if (!seen[cell] || depth[cell] !== highest) continue;
+      if (waiting === 1) break;
+      const reason = reasons[cell];
+      if (reason < 0 || exhausted()) return null;
+      seen[cell] = 0;
+      waiting--;
+      for (const parent of antecedents(reason, prefix[cell], cell, expanded++ < 2)) add(parent);
+    }
+    if (cursor < 0) return null;
+    earlier.sort((first, second) => depth[second] - depth[first] || assignedAt[second] - assignedAt[first]);
+    const pivot = trail[cursor];
+    const members = Uint16Array.from([pivot, ...earlier], cell => 2 * cell + grid[cell]);
+    return { members, target: earlier.length === 0 ? 0 : depth[earlier[0]] };
+  }
+
+  for (let cell = 0; cell < area; cell++) {
+    if (grid[cell] >= 0) continue;
+    unknown++;
+    rowUnknown[row[cell]]++;
+    colUnknown[col[cell]]++;
+  }
+  for (let line = 0; line < size; line++) queue(line);
+  while (!exhausted()) {
+    const result = propagateAll();
+    if (result < -1) break;
+    if (result >= 0) {
+      conflicts++;
+      const implication = explain(result);
+      if (!implication) break;
+      const { members, target } = implication;
+      undo(target);
+      const id = clauses.length;
+      clauses.push({ members, watch: [0, 1] });
+      if (members.length > 1) {
+        findList(members[0]).push(id);
+        findList(members[1]).push(id);
+      }
+      assign(members[0] >>> 1, 1 - (members[0] & 1), size + id, trail.length);
+      bump /= 0.97;
+      if (bump > 1e80) {
+        for (let cell = 0; cell < area; cell++) activity[cell] *= 1e-80;
+        bump *= 1e-80;
+      }
+      continue;
+    }
+    if (!unknown) return { solved: true, grid, nodes, conflicts, bestKnown: area };
+    const known = area - unknown;
+    bestKnown = Math.max(bestKnown, known);
+    if (conflicts >= restartAt && choices.length > 0) {
+      undo(0);
+      restartDistance = Math.ceil(restartDistance * 1.45);
+      restartAt = conflicts + restartDistance;
+      for (let line = 0; line < size; line++) queue(line);
+      continue;
+    }
+    const rounds = reestimates === 0 ? options.rounds ?? 40 : options.laterRounds ?? 15;
+    const refreshCost = area * Math.ceil(160 * rounds / 18);
+    if (reestimates < 20 && known - guideKnown >= 330 && pool.work - workFloor > refreshCost) {
+      pool.work -= refreshCost;
+      const estimate = model.estimate(Uint8Array.from(grid, value => value < 0 ? 0 : 2 - value), rounds, options.damping ?? 0.67, options.reverse ?? true);
+      if (estimate) {
+        rootGuide ??= estimate;
+        guide = estimate;
+      }
+      reestimates++;
+      guideKnown = known;
+    }
+    const preferences = known + 550 < guideKnown ? rootGuide : guide;
+    let chosen = -1;
+    let best = -Infinity;
+    pool.work -= Math.ceil(area / 8);
+    for (let cell = 0; cell < area; cell++) {
+      if (grid[cell] >= 0) continue;
+      const odds = preferences?.[cell] ?? 0;
+      const score = (options.activityWeight ?? 22) * activity[cell] / bump + (options.bias ?? 16) * Math.abs(odds) - rowUnknown[row[cell]] - colUnknown[col[cell]];
+      if (score > best) { best = score; chosen = cell; }
+    }
+    if (chosen < 0) break;
+    const odds = preferences?.[chosen] ?? 0;
+    const value = Number(odds >= 0);
+    pool.nodes--;
+    nodes++;
+    choices.push(trail.length);
+    assign(chosen, value, -1, trail.length);
+  }
+  return { solved: false, grid: startingGrid, nodes, conflicts, bestKnown };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
