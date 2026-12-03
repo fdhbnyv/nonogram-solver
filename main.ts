@@ -369,6 +369,11 @@ function makeLineInfo(clue, n) {
       info.patterns = { black, all: (1n << BigInt(patterns.length)) - 1n };
     }
   }
+  if (S <= 96 && !info.patterns) {
+    const masks = [emptyLoops, finalStates, filledAdvances, emptyAdvances, filledAdvances | emptyAdvances];
+    info.words = Int32Array.from(masks.flatMap(mask => [0n, 32n, 64n].map(shift => Number((mask >> shift) & 0xffffffffn))));
+    info.wordPrefixes = new Int32Array(3 * n);
+  }
   return info;
 }
 
@@ -376,6 +381,7 @@ function makeLineInfo(clue, n) {
 // Returns -1 on contradiction, else the number of cells newly determined.
 function solveLine(info, cells) {
   if (info.patterns) return solvePatterns(info.patterns, cells);
+  if (info.words) return solveWordLine(info, cells);
   const { n, emptyLoops, emptyAdvances, filledAdvances, finalStates, prefixes } = info;
   let reachable = 1n;
   for (let pos = 0; pos < n; pos++) {
@@ -961,7 +967,11 @@ export function budgetFor(p) {
 }
 
 export function solveSet(puzzles, onAttempt = () => {}) {
-  const primaryWork = 260_000_000;
+  const largeCount = puzzles.filter(({ puzzle }) => Math.min(puzzle.width, puzzle.height) >= 60).length;
+  const ceiling = largeCount >= 7 ? 210_000_000 : 235_000_000;
+  const compactWork = solveCompactPuzzles(puzzles, onAttempt);
+  const placementWork = placementPasses(puzzles, ceiling - compactWork - 44_000_000, onAttempt);
+  const primaryWork = Math.max(0, ceiling - compactWork - placementWork - 28_000_000);
   const pool = { nodes: 950_000, work: primaryWork };
   for (const branch of ['belief', 'cell']) {
     const pending = puzzles.filter(entry => !entry.result?.solved);
@@ -983,11 +993,10 @@ export function solveSet(puzzles, onAttempt = () => {}) {
     }
   }
   const workSpent = primaryWork - pool.work;
-  const largeCount = puzzles.filter(({ puzzle }) => Math.min(puzzle.width, puzzle.height) >= 60).length;
   // Dense stress sets retain a shorter retry allowance because the primary
   // searches can spend most of the set's work on full-size puzzles.
   const retryLimit = largeCount >= 7 ? 16_000_000 : 128_000_000;
-  const extra = { nodes: 180_000, work: Math.min(retryLimit, 300_000_000 - workSpent) };
+  const extra = { nodes: 180_000, work: Math.min(retryLimit, ceiling - compactWork - placementWork - workSpent) };
   retryLargePuzzles(puzzles, extra, onAttempt);
 }
 
@@ -1027,11 +1036,14 @@ function main() {
     puzzle: parsePuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8')),
     result: null,
   }));
-  solveSet(puzzles);
-  for (const entry of puzzles) {
-    const { id, puzzle, result } = entry;
+  // Materialize a legal grid for every puzzle before starting any search.
+  for (const { id, puzzle } of puzzles) {
     mkdirSync(join(O, id), { recursive: true });
-    writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, result.grid));
+    writeFileSync(join(O, id, 'solution.txt'), ('.'.repeat(puzzle.width) + '\n').repeat(puzzle.height));
+  }
+  solveSet(puzzles);
+  for (const { id, puzzle, result } of puzzles) {
+    if (result?.solved) writeFileSync(join(O, id, 'solution.txt'), gridText(puzzle, result.grid));
   }
 }
 
@@ -1328,6 +1340,380 @@ export function solveWithConflicts(puzzle, startingGrid, pool, options = {}) {
     assign(chosen, value, -1, trail.length);
   }
   return { solved: false, grid: startingGrid, nodes, conflicts, bestKnown };
+}
+
+// A line automaton fits in three 32-bit words at the contest dimensions.
+// Forward states shift up on a run or separator and stay put on a gap.
+// The backward sweep keeps only states with a path to an accepting state.
+function solveWordLine(info, cells) {
+  const { n, words, wordPrefixes } = info;
+  const [loop0, loop1, loop2, end0, end1, end2, fill0, fill1, fill2, gap0, gap1, gap2, all0, all1, all2] = words;
+  let low = 1, mid = 0, high = 0;
+  for (let pos = 0; pos < n; pos++) {
+    const slot = 3 * pos;
+    wordPrefixes[slot] = low;
+    wordPrefixes[slot + 1] = mid;
+    wordPrefixes[slot + 2] = high;
+    const value = cells[pos];
+    const a = low & (value === 1 ? fill0 : value === 0 ? gap0 : all0);
+    const b = mid & (value === 1 ? fill1 : value === 0 ? gap1 : all1);
+    const c = high & (value === 1 ? fill2 : value === 0 ? gap2 : all2);
+    low = (a << 1) | (value === 1 ? 0 : low & loop0);
+    mid = (b << 1) | (a >>> 31) | (value === 1 ? 0 : mid & loop1);
+    high = (c << 1) | (b >>> 31) | (value === 1 ? 0 : high & loop2);
+    if (!(low | mid | high)) return -1;
+  }
+  if (!((low & end0) | (mid & end1) | (high & end2))) return -1;
+  low = end0;
+  mid = end1;
+  high = end2;
+  let changed = 0;
+  for (let pos = n - 1; pos >= 0; pos--) {
+    const value = cells[pos];
+    const a = (low >>> 1) | (mid << 31);
+    const b = (mid >>> 1) | (high << 31);
+    const c = high >>> 1;
+    const white0 = value === 1 ? 0 : (low & loop0) | (a & gap0);
+    const white1 = value === 1 ? 0 : (mid & loop1) | (b & gap1);
+    const white2 = value === 1 ? 0 : (high & loop2) | (c & gap2);
+    const black0 = value === 0 ? 0 : a & fill0;
+    const black1 = value === 0 ? 0 : b & fill1;
+    const black2 = value === 0 ? 0 : c & fill2;
+    if (value === -1) {
+      const slot = 3 * pos;
+      const p = wordPrefixes[slot], q = wordPrefixes[slot + 1], r = wordPrefixes[slot + 2];
+      const canWhite = Boolean((p & white0) | (q & white1) | (r & white2));
+      const canBlack = Boolean((p & black0) | (q & black1) | (r & black2));
+      if (canWhite !== canBlack) {
+        cells[pos] = Number(canBlack);
+        changed++;
+      }
+    }
+    low = white0 | black0;
+    mid = white1 | black1;
+    high = white2 | black2;
+  }
+  return changed;
+}
+
+// Sum-product messages on a lattice of block placements. An optional space
+// moves right and a complete black run advances to the next block. Using
+// white as the unit weight makes a run's weight a single prefix difference.
+class PlacementBeliefs {
+  readonly lines;
+  readonly rows;
+  readonly cols;
+  readonly forward;
+  readonly transfer;
+  readonly back;
+  readonly black;
+  readonly white;
+  readonly prefix;
+  readonly blocked;
+  readonly prior;
+
+  constructor(puzzle) {
+    const { width, height } = puzzle;
+    const n = Math.max(width, height) + 2;
+    this.rows = new Float64Array(width * height);
+    this.cols = new Float64Array(width * height);
+    this.forward = new Float64Array(n * n);
+    this.transfer = new Float64Array(n * n);
+    this.back = new Float64Array(n);
+    this.black = new Float64Array(n);
+    this.white = new Float64Array(n);
+    this.prefix = new Float64Array(n);
+    this.blocked = new Uint8Array(n);
+    this.prior = new Float64Array(n);
+    this.lines = [...puzzle.rows, ...puzzle.cols].map((clues, index) => {
+      const row = index < height;
+      const length = row ? width : height;
+      const starts = [];
+      let packed = 0;
+      for (let j = 0; j < clues.length; j++) {
+        starts.push(packed);
+        packed += clues[j] + Number(j + 1 < clues.length);
+      }
+      return {
+        clues, starts, packed, length, row,
+        cells: Uint16Array.from({ length }, (_, j) => row ? index * width + j : j * width + index - height),
+      };
+    });
+  }
+
+  sweep(grid, damping) {
+    const { forward, transfer, back, white, black, prefix, blocked, prior } = this;
+    for (let l = 0; l < this.lines.length; l++) {
+      const { cells, clues, starts, row, packed, length } = this.lines[l];
+      const incoming = row ? this.cols : this.rows;
+      const outgoing = row ? this.rows : this.cols;
+      const slack = length - packed;
+      const stride = slack + 1;
+      for (let j = 0; j < length; j++) {
+        const c = cells[j];
+        const field = grid[c] < 0 ? Math.max(-8, Math.min(8, incoming[c])) : 0;
+        prior[j] = field;
+        prefix[j + 1] = prefix[j] + field;
+        blocked[j + 1] = blocked[j] + Number(grid[c] === 0);
+      }
+      forward[0] = 1;
+      for (let s = 1; s <= slack; s++) forward[s] = grid[cells[s - 1]] === 1 ? 0 : forward[s - 1];
+      for (let k = 0; k < clues.length; k++) {
+        const base = starts[k];
+        const size = clues[k];
+        const sep = Number(k + 1 < clues.length);
+        const offset = k * stride;
+        let left = 0;
+        for (let s = 0; s <= slack; s++) {
+          const begin = base + s, end = begin + size;
+          const weight = blocked[end] === blocked[begin] && (!sep || grid[cells[end]] !== 1)
+            ? Math.exp(prefix[end] - prefix[begin]) : 0;
+          transfer[offset + s] = weight;
+          left = weight * forward[offset + s] + (s > 0 && grid[cells[end + sep - 1]] !== 1 ? left : 0);
+          forward[offset + stride + s] = left;
+        }
+      }
+      const last = clues.length * stride;
+      if (!(forward[last + slack] > 0)) return false;
+      white.fill(0, 0, length);
+      black.fill(0, 0, length);
+      back[slack] = 1;
+      for (let s = slack - 1; s >= 0; s--) {
+        back[s] = grid[cells[packed + s]] === 1 ? 0 : back[s + 1];
+        white[packed + s] = forward[last + s] * back[s];
+      }
+      for (let k = clues.length - 1; k >= 0; k--) {
+        const base = starts[k], size = clues[k], offset = k * stride;
+        let right = 0;
+        for (let s = slack; s >= 0; s--) {
+          const begin = base + s, end = begin + size;
+          const count = forward[offset + s];
+          const run = transfer[offset + s] * back[s];
+          const mass = run * count;
+          if (mass > 0) {
+            for (let j = begin; j < end; j++) black[j] += mass;
+            if (k + 1 < clues.length) white[end] += mass;
+          }
+          if (grid[cells[begin]] === 1) right = 0;
+          white[begin] += right * count;
+          back[s] = right = right + run;
+        }
+      }
+      for (let j = 0; j < length; j++) {
+        const c = cells[j];
+        if (grid[c] >= 0) continue;
+        const field = Math.max(-10, Math.min(10, Math.log(black[j] / white[j]) - prior[j]));
+        outgoing[c] += damping * (field - outgoing[c]);
+      }
+    }
+    return true;
+  }
+}
+
+// Merge the best paths arriving from the left (a space) and from the
+// preceding block. The two transitions describe disjoint pattern sets.
+function bestPatterns(line, grid, fields, count) {
+  const { cells, clues, starts, length, packed } = line;
+  const slack = length - packed, stride = slack + 1;
+  const scores = new Float64Array((clues.length + 1) * stride * count).fill(-Infinity);
+  const parent = new Int16Array(scores.length);
+  const prefix = new Float64Array(length + 1), whites = new Uint8Array(length + 1);
+  for (let i = 0; i < length; i++) {
+    prefix[i + 1] = prefix[i] + fields[cells[i]];
+    whites[i + 1] = whites[i] + Number(grid[cells[i]] === 0);
+  }
+  scores[0] = 0;
+  for (let s = 1; s <= slack; s++) {
+    if (grid[cells[s - 1]] !== 1) scores[s * count] = scores[(s - 1) * count];
+  }
+  for (let k = 0; k < clues.length; k++) {
+    const size = clues[k], separator = Number(k + 1 < clues.length);
+    for (let s = 0; s <= slack; s++) {
+      const begin = starts[k] + s, end = begin + size;
+      const from = (k * stride + s) * count, to = from + stride * count;
+      const canRun = whites[begin] === whites[end] && (!separator || grid[cells[end]] !== 1);
+      const canSkip = s > 0 && grid[cells[end + separator - 1]] !== 1;
+      const weight = prefix[end] - prefix[begin];
+      let runRank = 0, skipRank = 0;
+      for (let rank = 0; rank < count; rank++) {
+        const run = canRun && runRank < count ? scores[from + runRank] + weight : -Infinity;
+        const skip = canSkip && skipRank < count ? scores[to - count + skipRank] : -Infinity;
+        if (run === -Infinity && skip === -Infinity) break;
+        if (run >= skip) {
+          scores[to + rank] = run;
+          parent[to + rank] = runRank++;
+        } else {
+          scores[to + rank] = skip;
+          parent[to + rank] = ~skipRank++;
+        }
+      }
+    }
+  }
+  const patterns = [];
+  for (let rank = 0; rank < count; rank++) {
+    if (scores[(clues.length * stride + slack) * count + rank] === -Infinity) break;
+    const pattern = new Int8Array(length);
+    let block = clues.length, s = slack, index = rank;
+    while (block > 0) {
+      const previous = parent[(block * stride + s) * count + index];
+      if (previous < 0) {
+        s--;
+        index = ~previous;
+      } else {
+        block--;
+        index = previous;
+        const start = starts[block] + s;
+        pattern.fill(1, start, start + clues[block]);
+      }
+    }
+    patterns.push(pattern);
+  }
+  return patterns;
+}
+
+// Alternate messages between the horizontal and vertical placement lattices.
+// Keep the messages between batches of decisions, including after backtracking.
+// They supply preferences only. Exact propagation checks every assignment.
+function placeCells(puzzle, pool, refreshEvery, rounds, damping) {
+  const { width, height } = puzzle;
+  const area = width * height;
+  const model = new PlacementBeliefs(puzzle);
+  const ctx = makeCtx(puzzle, pool);
+  const blank = new Int8Array(area).fill(-1);
+  const scores = new Float64Array(area);
+  const stack = [];
+  let grid = blank.slice(), seed = null;
+  let refresh = true, since = refreshEvery;
+  while (pool.nodes > 0 && pool.work > 0) {
+    const status = propagate(ctx, grid, seed);
+    if (status === 'solved') return grid;
+    if (status === 'contradiction') {
+      const point = stack.pop();
+      if (!point) break;
+      grid = point.grid;
+      grid[point.cell] = 1 - point.value;
+      seed = [Math.floor(point.cell / width), height + point.cell % width];
+      pool.nodes--;
+      since++;
+      continue;
+    }
+    if (since >= refreshEvery) {
+      const limit = refresh ? 36 : rounds;
+      refresh = false;
+      for (let r = 0; r < limit && pool.work >= 3 * area; r++) {
+        pool.work -= 3 * area;
+        if (!model.sweep(grid, damping)) break;
+      }
+      for (let c = 0; c < area; c++) scores[c] = model.rows[c] + model.cols[c];
+      since = 0;
+    }
+    let chosen = -1, best = -1;
+    for (let c = 0; c < area; c++) {
+      if (grid[c] >= 0) continue;
+      const certainty = Math.abs(scores[c]);
+      if (certainty > best) { chosen = c; best = certainty; }
+    }
+    if (chosen < 0) break;
+    const value = Number(scores[chosen] >= 0);
+    stack.push({ grid, cell: chosen, value });
+    grid = grid.slice();
+    grid[chosen] = value;
+    seed = [Math.floor(chosen / width), height + chosen % width];
+    since++;
+    pool.nodes--;
+    pool.work -= Math.ceil(area / 8);
+  }
+  return null;
+}
+
+// Fix a whole line when most of its remaining bits have high confidence.
+// The four highest-weight distinct patterns provide alternative branches.
+function placeLines(puzzle, pool) {
+  const { width, height } = puzzle;
+  const area = width * height;
+  const ctx = makeCtx(puzzle, pool);
+  const model = new PlacementBeliefs(puzzle);
+  const blank = new Int8Array(area).fill(-1);
+  const risk = new Float64Array(area);
+  const pending = [{ grid: blank, dirty: null }];
+  let first = true;
+  while (pending.length && pool.nodes > 0 && pool.work > 0) {
+    const { grid, dirty } = pending.pop();
+    pool.nodes--;
+    const status = propagate(ctx, grid, dirty);
+    if (status === 'contradiction') continue;
+    if (status === 'solved') return grid;
+    const rounds = first ? 32 : 4;
+    first = false;
+    for (let r = 0; r < rounds && pool.work > 0; r++) {
+      pool.work -= 3 * area;
+      if (!model.sweep(grid, 0.65)) break;
+    }
+    for (let c = 0; c < area; c++) {
+      risk[c] = grid[c] < 0 ? 1 / (1 + Math.exp(Math.abs(model.rows[c] + model.cols[c]))) : 0;
+    }
+    let picked = null, best = Infinity;
+    for (const line of model.lines) {
+      let sum = 0, unknown = 0;
+      for (const c of line.cells) {
+        if (grid[c] >= 0) continue;
+        sum += risk[c];
+        unknown++;
+      }
+      if (unknown && sum < best) { best = sum; picked = line; }
+    }
+    if (!picked) break;
+    const incoming = picked.row ? model.cols : model.rows;
+    const patterns = bestPatterns(picked, grid, incoming, 4);
+    const changed = [];
+    for (const c of picked.cells) {
+      if (grid[c] < 0) changed.push(picked.row ? height + c % width : Math.floor(c / width));
+    }
+    for (let i = patterns.length - 1; i >= 0; i--) {
+      const child = grid.slice();
+      for (let j = 0; j < picked.length; j++) child[picked.cells[j]] = patterns[i][j];
+      pending.push({ grid: child, dirty: changed });
+    }
+  }
+  return null;
+}
+
+function solveCompactPuzzles(entries, onAttempt) {
+  const pool = { nodes: 65_000, work: 32_000_000 };
+  for (const entry of entries) {
+    const { puzzle } = entry;
+    if (Math.min(puzzle.width, puzzle.height) >= 36 || pool.nodes <= 0 || pool.work <= 0) continue;
+    const before = pool.work;
+    const result = solvePuzzle(puzzle, budgetFor(puzzle), { pool, branch: 'belief', workFloor: Math.max(0, before - 8_000_000) });
+    if (result.solved) entry.result = { solved: true, grid: result.grid };
+    onAttempt({ id: entry.id, branch: 'compact-belief', solved: result.solved, nodes: result.nodes, work: before - pool.work });
+  }
+  return 32_000_000 - pool.work;
+}
+
+function placementPasses(entries, ceiling, onAttempt) {
+  let remainingWork = Math.min(145_000_000, ceiling);
+  const initial = remainingWork;
+  let remainingNodes = 48_000;
+  // Give each puzzle one short pass before revisiting unresolved puzzles.
+  for (const strategy of ['cells', 'patterns', 'slower-cells']) {
+    for (const entry of entries) {
+      const { puzzle } = entry;
+      if (entry.result?.solved || Math.min(puzzle.width, puzzle.height) < 36) continue;
+      if (remainingWork <= 0 || remainingNodes <= 0) break;
+      const nodes = Math.min(4000, remainingNodes), work = Math.min(9_000_000, remainingWork);
+      const slice = { nodes, work };
+      let grid;
+      if (strategy === 'patterns') grid = placeLines(puzzle, slice);
+      else if (strategy === 'cells') grid = placeCells(puzzle, slice, 12, 4, 0.65);
+      else grid = placeCells(puzzle, slice, 20, 6, 0.55);
+      remainingWork -= work - slice.work;
+      remainingNodes -= nodes - slice.nodes;
+      if (grid) entry.result = { grid, solved: true };
+      onAttempt({ id: entry.id, branch: strategy, solved: Boolean(grid), nodes: nodes - slice.nodes, work: work - slice.work });
+    }
+  }
+  return initial - remainingWork;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
